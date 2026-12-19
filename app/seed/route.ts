@@ -74,6 +74,43 @@ async function createCollectRuns() {
   `;
 }
 
+// 따릉이 대여소: 대여소마다 가장 최근 자전거 수 (수집기가 5분마다 덮어쓴다)
+async function createBikeStations() {
+  await sql`
+    CREATE TABLE IF NOT EXISTS bike_stations (
+      station_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      lat DOUBLE PRECISION NOT NULL,
+      lon DOUBLE PRECISION NOT NULL,
+      rack_tot INT,
+      bikes INT,
+      shared INT,
+      updated_at TIMESTAMPTZ NOT NULL
+    );
+  `;
+}
+
+// 버스 노선별 정류장 순서: 출발 정류장에서 탄 버스가 도착 정류장에 서는지 판단하는 데 쓴다
+async function createBusRouteStations() {
+  await sql`
+    CREATE TABLE IF NOT EXISTS bus_route_stations (
+      route_id TEXT NOT NULL,
+      route_nm TEXT NOT NULL,
+      route_type TEXT,
+      seq INT NOT NULL,
+      station TEXT,
+      ars_id TEXT,
+      station_nm TEXT,
+      direction TEXT,
+      gps_x DOUBLE PRECISION,
+      gps_y DOUBLE PRECISION,
+      full_sect_dist REAL,
+      PRIMARY KEY (route_id, seq)
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS bus_route_stations_pos ON bus_route_stations (gps_y, gps_x)`;
+}
+
 export async function GET() {
   // 빌드할 때 미리 실행되지 않고, 주소에 접속했을 때만 실행되게 한다
   await connection();
@@ -81,6 +118,8 @@ export async function GET() {
     await createBusArrivals();
     await createBusPositions();
     await createCollectRuns();
+    await createBikeStations();
+    await createBusRouteStations();
     return Response.json({ message: 'Tables created successfully' });
   } catch (error) {
     return Response.json({ error }, { status: 500 });

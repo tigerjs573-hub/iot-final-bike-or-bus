@@ -31,6 +31,9 @@ const POS_ROUTES = [
 const ALL_ROUTES = [...ARR_ROUTES, ...POS_ROUTES];
 const ARR_INTERVAL_MS = 3 * 60 * 1000;
 const POS_INTERVAL_MS = 10 * 60 * 1000;
+// 따릉이 대여소 현황: 한 번에 3번 호출(약 2,700곳). 5분마다면 하루 864번
+const BIKE_INTERVAL_MS = 5 * 60 * 1000;
+const SEOUL_KEY = encodeURIComponent((process.env.SEOUL_OPEN_API_KEY ?? '').trim());
 // 상세기능마다 하루 1,000건 한도. 시험 호출용으로 50건을 남긴다
 const DAILY_CAP = 950;
 const DIR = 'data';
@@ -219,9 +222,56 @@ async function collect(kind) {
   console.log(`${at} ${kind === 'arr' ? '도착' : '위치'} | ${summary.join(' | ')} | 오늘 호출 ${c[op] ?? 0}`);
 }
 
-const run = (kind) => collect(kind).catch((e) => console.log(`${kstNow()} 수집 오류: ${e.message}`));
+// ---- 따릉이 대여소 수집 (서울 열린데이터광장 bikeList) ----
+const BIKE_COLS = ['collected_at', 'station_id', 'name', 'bikes', 'rack_tot', 'shared', 'lat', 'lon'];
+async function collectBikes() {
+  if (!SEOUL_KEY) return console.log(`${kstNow()} 따릉이 | .env.local에 SEOUL_OPEN_API_KEY가 없어 건너뜀`);
+  const at = kstNow();
+  const rows = [];
+  // 한 번에 1,000곳까지만 주므로 1,000개씩 나눠 받는다
+  for (let start = 1; ; start += 1000) {
+    if (!canCall('bikeList')) throw new Error(`bikeList 오늘 한도(${DAILY_CAP}) 도달`);
+    countCall('bikeList');
+    const res = await fetch(`http://openapi.seoul.go.kr:8088/${SEOUL_KEY}/json/bikeList/${start}/${start + 999}/`,
+      { signal: AbortSignal.timeout(20000) });
+    const data = await res.json();
+    const page = data.rentBikeStatus;
+    if (!page) {
+      if (data.RESULT?.CODE === 'INFO-200') break; // 더 받을 데이터 없음
+      throw new Error(`bikeList 오류 ${data.RESULT?.CODE} ${data.RESULT?.MESSAGE}`);
+    }
+    rows.push(...page.row);
+    if (page.row.length < 1000) break;
+  }
+  const csvRows = rows.map((x) => [at, x.stationId, x.stationName, x.parkingBikeTotCnt, x.rackTotCnt, x.shared,
+    x.stationLatitude, x.stationLongitude]);
+  appendCsv('bike_status', BIKE_COLS, csvRows);
+  let dbNote = '';
+  if (sql) {
+    try {
+      // 대여소마다 가장 최근 값 하나만 둔다 (지난 기록은 CSV에 남는다)
+      const dbRows = rows.map((x) => ({
+        station_id: x.stationId, name: x.stationName, lat: Number(x.stationLatitude), lon: Number(x.stationLongitude),
+        rack_tot: Number(x.rackTotCnt), bikes: Number(x.parkingBikeTotCnt), shared: Number(x.shared), updated_at: at,
+      }));
+      await sql`INSERT INTO bike_stations ${sql(dbRows)}
+        ON CONFLICT (station_id) DO UPDATE SET name = EXCLUDED.name, lat = EXCLUDED.lat, lon = EXCLUDED.lon,
+          rack_tot = EXCLUDED.rack_tot, bikes = EXCLUDED.bikes, shared = EXCLUDED.shared, updated_at = EXCLUDED.updated_at`;
+      await sql`INSERT INTO collect_runs (kind, collected_at, ok_routes, failed_routes, summary)
+        VALUES ('bike', ${at}, ${rows.length}, 0, ${`대여소 ${rows.length}곳`})`;
+    } catch (e) {
+      dbNote = ` DB실패(${e.message})`;
+    }
+  }
+  console.log(`${at} 따릉이 | 대여소 ${rows.length}곳${dbNote} | 오늘 호출 ${loadCalls().bikeList ?? 0}`);
+}
+
+const run = (kind) => (kind === 'bike' ? collectBikes() : collect(kind))
+  .catch((e) => console.log(`${kstNow()} 수집 오류(${kind}): ${e.message}`));
 await run('arr');
 await run('pos');
+await run('bike');
 if (process.argv.includes('--once')) cleanup();
 setInterval(() => run('arr'), ARR_INTERVAL_MS);
 setInterval(() => run('pos'), POS_INTERVAL_MS);
+setInterval(() => run('bike'), BIKE_INTERVAL_MS);
