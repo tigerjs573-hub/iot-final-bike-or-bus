@@ -99,7 +99,7 @@ export default async function Comparison({ fromId, toId }: { fromId: string; toI
 
       <div className="rounded-lg border border-gray-200 p-4">
         <div className="flex items-baseline justify-between">
-          <h3 className="font-semibold text-sky-700">버스{best ? ` ${best.route}` : ''}</h3>
+          <h3 className="font-semibold text-sky-700">버스{bus.plans[0] ? ` ${bus.plans[0].route}` : ''}</h3>
           <p className="text-xl font-bold">{busTotal === null ? '–' : m(busTotal)}</p>
         </div>
         {bus.plans.length === 0 && (
