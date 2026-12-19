@@ -49,11 +49,12 @@ export default async function Comparison({ fromId, toId }: { fromId: string; toI
   const best = bus.plans.find((p) => p.totalMin !== null);
   const bikeTotal = bike.totalMin;
   const busTotal = best?.totalMin ?? null;
-  const scale = Math.max(bike.slowTotalMin, busTotal ?? 0, ...bus.plans.map((p) => p.walkToMin + p.rideMin + p.walkFromMin));
+  const scale = Math.max(bike.slowTotalMin ?? 0, busTotal ?? 0, ...bus.plans.map((p) => p.walkToMin + p.rideMin + p.walkFromMin));
   const bikeAgeMin = Math.round(from.age_min);
 
   let verdict = '';
-  if (from.bikes === 0) verdict = '출발 대여소에 지금 자전거가 없어요';
+  if (bikeTotal === null && busTotal === null) verdict = '지금은 따릉이도 버스도 찾지 못했어요';
+  else if (bikeTotal === null) verdict = `근처 1km 안에 자전거가 없어요. 버스(${best!.route})를 추천해요`;
   else if (busTotal === null) verdict = '지금 탈 수 있는 버스를 찾지 못했어요. 따릉이를 추천해요';
   else if (Math.abs(bikeTotal - busTotal) < 1) verdict = '따릉이와 버스가 거의 같아요';
   else verdict = bikeTotal < busTotal
@@ -74,13 +75,20 @@ export default async function Comparison({ fromId, toId }: { fromId: string; toI
         <div className="flex items-baseline justify-between">
           <h3 className="font-semibold text-emerald-700">따릉이</h3>
           <p className="text-xl font-bold">
-            {m(bikeTotal)} <span className="text-sm font-normal text-gray-500">(늦으면 {m(bike.slowTotalMin)})</span>
+            {bikeTotal === null || bike.slowTotalMin === null ? (
+              '–'
+            ) : (
+              <>
+                {m(bikeTotal)} <span className="text-sm font-normal text-gray-500">(늦으면 {m(bike.slowTotalMin)})</span>
+              </>
+            )}
           </p>
         </div>
         <div className="mt-3">
           <Bar
             scale={scale}
             segments={[
+              ...(bike.walkToMin > 0 ? [{ label: '다른 대여소까지 걷기', min: bike.walkToMin, color: 'bg-emerald-100' }] : []),
               { label: '대여·반납', min: ASSUME.bikeDockMin, color: 'bg-emerald-200' },
               { label: '타고 가기', min: bike.rideMin, color: 'bg-emerald-600' },
             ]}
@@ -89,10 +97,15 @@ export default async function Comparison({ fromId, toId }: { fromId: string; toI
         <p className={`mt-2 text-sm ${from.bikes === 0 ? 'text-red-600' : 'text-gray-600'}`}>
           출발 대여소 자전거 {from.bikes}대 ({bikeAgeMin}분 전 기준)
         </p>
-        {bike.alternatives.length > 0 && (
+        {bike.walkToMin > 0 && (
           <p className="mt-1 text-sm text-gray-600">
-            가까운 다른 대여소:{' '}
-            {bike.alternatives.map((a) => `${a.name}(${a.bikes}대, 걸어서 ${m(a.walkMin)})`).join(', ')}
+            그래서 {bike.startName}(자전거 {bike.startBikes}대)까지 걸어가서 타는 시간으로 계산했어요.
+          </p>
+        )}
+        {bikeTotal === null && <p className="mt-1 text-sm text-gray-600">1km 안에 자전거가 있는 대여소가 없어요.</p>}
+        {bike.risky && (
+          <p className="mt-1 text-sm text-amber-700">
+            자전거가 {bike.startBikes}대뿐이라 걸어가는 사이 없어질 수 있어요. &apos;늦으면&apos; 시간에 다른 대여소까지 걷는 경우를 넣었어요.
           </p>
         )}
       </div>

@@ -8,6 +8,8 @@ export const ASSUME = {
   bikeKmh: 13, // 따릉이 보통 속도
   bikeSlowKmh: 10, // 따릉이가 느린 경우 (지각 위험 계산용)
   bikeDockMin: 1, // 대여·반납에 드는 시간
+  lowStock: 5, // 자전거가 이보다 적으면 걸어가는 사이 없어질 수 있다고 본다
+  altRadiusM: 1000, // 자전거가 없을 때 다른 대여소를 찾는 거리
   busKmh: 15, // 정차 시간을 포함한 버스 속도 (API 예측을 못 구했을 때만 사용)
 };
 
@@ -23,11 +25,13 @@ export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: numbe
 const walkMin = (km: number) => ((km * ASSUME.detour) / ASSUME.walkKmh) * 60;
 
 export type BikePlan = {
+  startName: string; // 실제로 자전거를 빌리는 대여소
+  startBikes: number;
+  walkToMin: number; // 출발 대여소에 자전거가 없어 다른 대여소까지 걷는 시간
   rideMin: number;
-  totalMin: number;
-  slowTotalMin: number;
-  bikesAtStart: number;
-  alternatives: { name: string; bikes: number; walkMin: number }[];
+  totalMin: number | null; // 1km 안에 자전거가 하나도 없으면 null
+  slowTotalMin: number | null;
+  risky: boolean; // 자전거가 1~4대라 도착 전에 없어질 수 있음
 };
 
 export type BusPlan = {
@@ -43,14 +47,44 @@ export type BusPlan = {
   totalMin: number | null;
 };
 
-function planBike(from: BikeStation, to: BikeStation, straightKm: number) {
-  const rideKm = straightKm * ASSUME.detour;
-  const rideMin = (rideKm / ASSUME.bikeKmh) * 60;
+const rideMin = (s: BikeStation, to: BikeStation, kmh: number) =>
+  ((distanceKm(s.lat, s.lon, to.lat, to.lon) * ASSUME.detour) / kmh) * 60;
+
+// 11번 문서의 3단계 재고 규칙: 0대면 다른 대여소에서 다시 계산, 1~4대면 '늦으면'에 다른 대여소까지 걷는 경우를 넣음
+// shortcut: 1~4대일 때 '3분 안에 없어질 확률 10% 이상' 판단 없이 항상 위험으로 본다. 따릉이 재고 기록 분석 뒤 확률로 바꾼다
+function planBike(from: BikeStation, to: BikeStation, nearby: BikeStation[]): BikePlan {
+  const viaAlt = nearby
+    .filter((s) => s.station_id !== to.station_id)
+    .map((s) => {
+      const walk = walkMin(distanceKm(from.lat, from.lon, s.lat, s.lon));
+      const ride = rideMin(s, to, ASSUME.bikeKmh);
+      return { s, walk, ride, total: walk + ASSUME.bikeDockMin + ride };
+    })
+    .sort((x, y) => x.total - y.total)[0];
+
+  if (from.bikes === 0) {
+    if (!viaAlt) return { startName: from.name, startBikes: 0, walkToMin: 0, rideMin: 0, totalMin: null, slowTotalMin: null, risky: false };
+    return {
+      startName: viaAlt.s.name,
+      startBikes: viaAlt.s.bikes,
+      walkToMin: viaAlt.walk,
+      rideMin: viaAlt.ride,
+      totalMin: viaAlt.total,
+      slowTotalMin: viaAlt.walk + ASSUME.bikeDockMin + rideMin(viaAlt.s, to, ASSUME.bikeSlowKmh),
+      risky: false,
+    };
+  }
+  const ride = rideMin(from, to, ASSUME.bikeKmh);
+  const slow = rideMin(from, to, ASSUME.bikeSlowKmh) + ASSUME.bikeDockMin;
+  const risky = from.bikes < ASSUME.lowStock;
   return {
-    rideMin,
-    totalMin: rideMin + ASSUME.bikeDockMin,
-    slowTotalMin: (rideKm / ASSUME.bikeSlowKmh) * 60 + ASSUME.bikeDockMin,
-    bikesAtStart: from.bikes,
+    startName: from.name,
+    startBikes: from.bikes,
+    walkToMin: 0,
+    rideMin: ride,
+    totalMin: ride + ASSUME.bikeDockMin,
+    slowTotalMin: risky && viaAlt ? Math.max(slow, viaAlt.total) : slow,
+    risky,
   };
 }
 
@@ -129,14 +163,9 @@ async function planBus(from: BikeStation, to: BikeStation, straightKm: number) {
 
 export async function compareTrip(from: BikeStation, to: BikeStation) {
   const straightKm = distanceKm(from.lat, from.lon, to.lat, to.lon);
-  const [bike, bus, nearby] = await Promise.all([
-    planBike(from, to, straightKm),
+  const [bus, nearby] = await Promise.all([
     planBus(from, to, straightKm),
-    from.bikes > 0 ? Promise.resolve([]) : nearbyBikeStations(from.lat, from.lon, from.station_id),
+    from.bikes >= ASSUME.lowStock ? Promise.resolve([]) : nearbyBikeStations(from.lat, from.lon, from.station_id, ASSUME.altRadiusM),
   ]);
-  const alternatives = nearby
-    .map((s) => ({ name: s.name, bikes: s.bikes, walkMin: walkMin(distanceKm(from.lat, from.lon, s.lat, s.lon)) }))
-    .sort((x, y) => x.walkMin - y.walkMin)
-    .slice(0, 3);
-  return { straightKm, bike: { ...bike, alternatives } as BikePlan, bus };
+  return { straightKm, bike: planBike(from, to, nearby), bus };
 }
