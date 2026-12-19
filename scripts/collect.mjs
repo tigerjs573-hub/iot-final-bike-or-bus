@@ -1,0 +1,184 @@
+// 서울 버스 도착·위치 정보를 3분마다 받아 CSV 파일에 쌓는 수집기 (데이터 로거)
+// 실행: node scripts/collect.mjs        (계속 실행)
+//       node scripts/collect.mjs --once (한 번만 실행해서 확인)
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+
+process.loadEnvFile('.env.local');
+// Encoding 형식 키를 넣었어도 동작하도록 한 번 풀어 준다
+const KEY = decodeURIComponent(process.env.DATA_GO_KR_KEY ?? '');
+if (!KEY) throw new Error('.env.local에 DATA_GO_KR_KEY가 없습니다');
+
+// 도착 정보: API 예측("N분 후")이 맞는지 채점용. 도착 시각을 촘촘히 잡아야 해서 3분마다
+const ARR_ROUTES = [
+  { nm: '7016', id: '100100447' },
+  { nm: '7611', id: '100100345' },
+  { nm: 'N26', id: '100100586' },
+];
+// 위치 정보: 시간대별 버스 속도 표본용, 10분마다
+// 서울 7개 권역마다 권역 안을 도는 지선 중 배차가 가장 짧은 노선. 따릉이가 서울에만 있으므로 경기도로 가는 노선은 뺐다
+const POS_ROUTES = [
+  { nm: '1164', id: '100100171' }, // 동북 (도봉·강북·성북·노원)
+  { nm: '2211', id: '100100194' }, // 동부 (동대문·중랑·성동·광진)
+  { nm: '3315', id: '100100221' }, // 동남 (강동·송파)
+  { nm: '4433', id: '100100247' }, // 강남 (서초·강남)
+  { nm: '5511', id: '100100250' }, // 서남 (동작·관악·금천)
+  { nm: '6628', id: '100100305' }, // 서남 (강서·양천·영등포·구로)
+  { nm: '7738', id: '100100364' }, // 서북 (은평·마포·서대문)
+];
+const ALL_ROUTES = [...ARR_ROUTES, ...POS_ROUTES];
+const ARR_INTERVAL_MS = 3 * 60 * 1000;
+const POS_INTERVAL_MS = 10 * 60 * 1000;
+// 상세기능마다 하루 1,000건 한도. 시험 호출용으로 50건을 남긴다
+const DAILY_CAP = 950;
+const DIR = 'data';
+mkdirSync(DIR, { recursive: true });
+
+// 한국 시각 문자열 (예: 2026-12-19T21:50:00.000+09:00)
+const kstNow = () => new Date(Date.now() + 9 * 3600e3).toISOString().replace('Z', '+09:00');
+const kstDate = () => kstNow().slice(0, 10);
+const kstMinutes = () => {
+  const t = kstNow();
+  return Number(t.slice(11, 13)) * 60 + Number(t.slice(14, 16));
+};
+
+// ---- 수집기가 두 개 동시에 돌지 않게 막기 ----
+const PID_FILE = `${DIR}/collector.pid`;
+if (existsSync(PID_FILE)) {
+  const old = Number(readFileSync(PID_FILE, 'utf8'));
+  try {
+    process.kill(old, 0);
+    console.log(`이미 수집기가 실행 중입니다 (pid ${old}). 종료합니다.`);
+    process.exit(0);
+  } catch {
+    // 남아 있던 파일일 뿐, 그 프로세스는 없다
+  }
+}
+writeFileSync(PID_FILE, String(process.pid));
+const cleanup = () => { try { unlinkSync(PID_FILE); } catch {} process.exit(0); };
+process.on('SIGINT', cleanup);
+process.on('SIGTERM', cleanup);
+
+// ---- 하루 호출 횟수 세기 (상세기능별) ----
+const CALLS_FILE = `${DIR}/calls.json`;
+function loadCalls() {
+  const c = existsSync(CALLS_FILE) ? JSON.parse(readFileSync(CALLS_FILE, 'utf8')) : {};
+  return c.date === kstDate() ? c : { date: kstDate() };
+}
+function canCall(op) {
+  return (loadCalls()[op] ?? 0) < DAILY_CAP;
+}
+function countCall(op) {
+  const c = loadCalls();
+  c[op] = (c[op] ?? 0) + 1;
+  writeFileSync(CALLS_FILE, JSON.stringify(c));
+}
+
+// ---- API 호출 ----
+async function callApi(path, params) {
+  const op = path.split('/')[1];
+  if (!canCall(op)) throw new Error(`${op} 오늘 한도(${DAILY_CAP}) 도달`);
+  const qs = new URLSearchParams({ serviceKey: KEY, resultType: 'json', ...params });
+  countCall(op);
+  // 이 API는 https가 안 되고 http만 된다
+  const res = await fetch(`http://ws.bus.go.kr/api/rest/${path}?${qs}`, { signal: AbortSignal.timeout(15000) });
+  const data = await res.json();
+  const head = data.msgHeader ?? {};
+  if (head.headerCd !== '0' && head.headerCd !== '4') {
+    // 4 = 결과 없음(운행 중인 버스 없음 등). 그 밖의 코드는 오류
+    throw new Error(`${op} 오류 ${head.headerCd} ${head.headerMsg}`);
+  }
+  return data.msgBody?.itemList ?? [];
+}
+
+// ---- CSV 저장 ----
+const cell = (v) => {
+  const s = String(v ?? '');
+  return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+};
+function appendCsv(name, columns, rows) {
+  const file = `${DIR}/${name}_${kstDate()}.csv`;
+  if (!existsSync(file)) appendFileSync(file, columns.join(',') + '\n');
+  if (rows.length) appendFileSync(file, rows.map((r) => r.map(cell).join(',')).join('\n') + '\n');
+}
+
+const ARR_COLS = ['collected_at', 'route_nm', 'route_id', 'sta_ord', 'st_id', 'ars_id', 'st_nm',
+  'veh_id1', 'plain_no1', 'tra_time1', 'exps1', 'kals1', 'neus1', 'is_arrive1', 'is_last1', 'arrmsg1',
+  'veh_id2', 'tra_time2', 'exps2', 'kals2', 'neus2', 'mk_tm'];
+const POS_COLS = ['collected_at', 'route_nm', 'route_id', 'veh_id', 'plain_no', 'sect_ord', 'sect_dist',
+  'full_sect_dist', 'stop_flag', 'is_run', 'last_st_id', 'next_st_id', 'next_st_tm', 'data_tm',
+  'gps_x', 'gps_y', 'congetion'];
+
+// ---- 노선별 운행 시간 (첫차 15분 전 ~ 막차 출발 90분 뒤) ----
+// 막차 출발 시각 뒤에도 막차가 계속 달리므로 90분을 더 본다
+let windows = { date: '' };
+async function refreshWindows() {
+  if (windows.date === kstDate()) return;
+  const next = { date: kstDate() };
+  for (const r of ALL_ROUTES) {
+    try {
+      const [info] = (await callApi('busRouteInfo/getBusRouteList', { strSrch: r.nm }))
+        .filter((x) => x.busRouteId === r.id);
+      const hm = (s) => Number(s.slice(8, 10)) * 60 + Number(s.slice(10, 12));
+      next[r.nm] = { start: (hm(info.firstBusTm) - 15 + 1440) % 1440, end: (hm(info.lastBusTm) + 90) % 1440 };
+    } catch (e) {
+      console.log(`${kstNow()} ${r.nm} 운행 시간 조회 실패, 계속 수집: ${e.message}`);
+      next[r.nm] = { start: 0, end: 1439 };
+    }
+  }
+  windows = next;
+}
+function inService(nm) {
+  const w = windows[nm];
+  const m = kstMinutes();
+  return w.start <= w.end ? m >= w.start && m <= w.end : m >= w.start || m <= w.end;
+}
+
+// ---- 노선 정류장 목록 (처음 한 번만, 구간 순번 → 정류장 연결용) ----
+async function saveStationsOnce(r) {
+  const file = `${DIR}/route_stations_${r.nm}.csv`;
+  if (existsSync(file)) return;
+  const items = await callApi('busRouteInfo/getStaionByRoute', { busRouteId: r.id });
+  const cols = ['route_nm', 'route_id', 'seq', 'station', 'ars_id', 'station_nm', 'direction', 'gps_x', 'gps_y', 'section_id', 'full_sect_dist'];
+  writeFileSync(file, cols.join(',') + '\n' + items.map((s) => [r.nm, r.id, s.seq, s.station, s.arsId,
+    s.stationNm, s.direction, s.gpsX, s.gpsY, s.section, s.fullSectDist].map(cell).join(',')).join('\n') + '\n');
+}
+
+// ---- 한 번 수집 (kind: 'arr' 도착 정보, 'pos' 위치 정보) ----
+async function collect(kind) {
+  await refreshWindows();
+  const at = kstNow();
+  const routes = kind === 'arr' ? ARR_ROUTES : POS_ROUTES;
+  const summary = [];
+  for (const r of routes) {
+    if (!inService(r.nm)) { summary.push(`${r.nm} 운행 시간 아님`); continue; }
+    try {
+      await saveStationsOnce(r);
+      if (kind === 'arr') {
+        const arr = await callApi('arrive/getArrInfoByRouteAll', { busRouteId: r.id });
+        appendCsv('bus_arrivals', ARR_COLS, arr.map((x) => [at, r.nm, r.id, x.staOrd, x.stId, x.arsId, x.stNm,
+          x.vehId1, x.plainNo1, x.traTime1, x.exps1, x.kals1, x.neus1, x.isArrive1, x.isLast1, x.arrmsg1,
+          x.vehId2, x.traTime2, x.exps2, x.kals2, x.neus2, x.mkTm]));
+        summary.push(`${r.nm} ${arr.length}곳`);
+      } else {
+        const pos = await callApi('buspos/getBusPosByRtid', { busRouteId: r.id });
+        appendCsv('bus_positions', POS_COLS, pos.map((x) => [at, r.nm, r.id, x.vehId, x.plainNo, x.sectOrd,
+          x.sectDist, x.fullSectDist, x.stopFlag, x.isrunyn, x.lastStnId, x.nextStId, x.nextStTm, x.dataTm,
+          x.gpsX, x.gpsY, x.congetion]));
+        summary.push(`${r.nm} ${pos.length}대`);
+      }
+    } catch (e) {
+      // 한 노선이 실패해도 나머지 노선은 계속 수집한다
+      summary.push(`${r.nm} 실패(${e.message})`);
+    }
+  }
+  const c = loadCalls();
+  const op = kind === 'arr' ? 'getArrInfoByRouteAll' : 'getBusPosByRtid';
+  console.log(`${at} ${kind === 'arr' ? '도착' : '위치'} | ${summary.join(' | ')} | 오늘 호출 ${c[op] ?? 0}`);
+}
+
+const run = (kind) => collect(kind).catch((e) => console.log(`${kstNow()} 수집 오류: ${e.message}`));
+await run('arr');
+await run('pos');
+if (process.argv.includes('--once')) cleanup();
+setInterval(() => run('arr'), ARR_INTERVAL_MS);
+setInterval(() => run('pos'), POS_INTERVAL_MS);
