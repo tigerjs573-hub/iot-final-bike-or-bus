@@ -1,10 +1,10 @@
 import Link from 'next/link';
 import { Suspense } from 'react';
 import Search from '@/app/ui/search';
-import StationResults from '@/app/ui/station-results';
+import PlaceResults from '@/app/ui/place-results';
 import Comparison from '@/app/ui/comparison';
 import Status from '@/app/ui/status';
-import { getBikeStation } from '@/app/lib/data';
+import { parseSpot, type Spot } from '@/app/lib/compare';
 
 const one = (v: string | string[] | undefined) => (typeof v === 'string' ? v : '');
 
@@ -22,7 +22,7 @@ export default function Page({ searchParams }: PageProps<'/'>) {
         </div>
       </header>
       <Suspense fallback={<div className="h-12 rounded-lg bg-gray-100" />}>
-        <Search placeholder="따릉이 대여소 이름으로 찾기 (예: 신촌역, 홍대입구)" />
+        <Search placeholder="장소나 주소로 찾기 (예: 홍대입구역, 연세대학교, 연세로 50)" />
       </Suspense>
       <Suspense fallback={<p className="mt-4 text-sm text-gray-400">불러오는 중…</p>}>
         <Body searchParams={searchParams} />
@@ -36,26 +36,27 @@ async function Body({ searchParams }: { searchParams: PageProps<'/'>['searchPara
   const query = one(sp.query);
   const from = one(sp.from);
   const to = one(sp.to);
+  const a = parseSpot(from);
+  const b = parseSpot(to);
   return (
     <>
-      <Picked from={from} to={to} query={query} />
+      <Picked a={a} b={b} from={from} to={to} query={query} />
       <Suspense key={query} fallback={<p className="mt-3 text-sm text-gray-400">찾는 중…</p>}>
-        <StationResults query={query} from={from} to={to} />
+        <PlaceResults query={query} from={from} to={to} />
       </Suspense>
-      {from && to ? (
+      {a && b ? (
         <Suspense key={`${from}-${to}`} fallback={<ComparisonSkeleton />}>
-          <Comparison fromId={from} toId={to} />
+          <Comparison from={a} to={b} />
         </Suspense>
       ) : (
-        <p className="mt-6 text-sm text-gray-500">대여소를 검색해서 출발과 도착을 골라 주세요.</p>
+        <p className="mt-6 text-sm text-gray-500">장소나 주소를 검색해서 출발과 도착을 골라 주세요.</p>
       )}
     </>
   );
 }
 
-// 고른 출발·도착 대여소와 바꾸기·지우기 링크
-async function Picked({ from, to, query }: { from: string; to: string; query: string }) {
-  const [a, b] = await Promise.all([from ? getBikeStation(from) : null, to ? getBikeStation(to) : null]);
+// 고른 출발·도착 장소와 바꾸기·지우기 링크
+function Picked({ a, b, from, to, query }: { a: Spot | null; b: Spot | null; from: string; to: string; query: string }) {
   const swap = new URLSearchParams({ ...(query && { query }), ...(to && { from: to }), ...(from && { to: from }) });
   return (
     <div className="mt-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">

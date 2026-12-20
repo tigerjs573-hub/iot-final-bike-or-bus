@@ -25,30 +25,28 @@ export async function searchBikeStations(query: string) {
   `;
 }
 
-export async function getBikeStation(id: string) {
-  const [station] = await sql<BikeStation[]>`
-    SELECT station_id, name, lat, lon, rack_tot, bikes, updated_at,
-      extract(epoch FROM now() - updated_at)::float / 60 AS age_min
-    FROM bike_stations
-    WHERE station_id = ${id}
-  `;
-  return station;
-}
-
 // 위도·경도 기준 약 m미터 사각형 (위도 1도 ≈ 111km, 서울에서 경도 1도 ≈ 88km)
 function box(lat: number, lon: number, m: number) {
   return { lat1: lat - m / 111000, lat2: lat + m / 111000, lon1: lon - m / 88000, lon2: lon + m / 88000 };
 }
 
-// 출발 대여소에 자전거가 없을 때 가까운 다른 대여소 (자전거 있는 곳)
-export async function nearbyBikeStations(lat: number, lon: number, excludeId: string, m = 500) {
+// 한 지점 근처의 따릉이 대여소 전부 (자전거 0대인 곳 포함, 고르는 건 compare.ts에서)
+export async function stationsNear(lat: number, lon: number, m: number) {
   const b = box(lat, lon, m);
   return sql<BikeStation[]>`
     SELECT station_id, name, lat, lon, rack_tot, bikes, updated_at,
       extract(epoch FROM now() - updated_at)::float / 60 AS age_min
     FROM bike_stations
     WHERE lat BETWEEN ${b.lat1} AND ${b.lat2} AND lon BETWEEN ${b.lon1} AND ${b.lon2}
-      AND bikes > 0 AND station_id <> ${excludeId}
+  `;
+}
+
+// 버스가 타는 정류장부터 내리는 정류장까지 지나는 정류장 좌표 (지도에 버스 경로를 그릴 때)
+export async function busStopsBetween(routeId: string, seqA: number, seqB: number) {
+  return sql<{ lat: number; lon: number }[]>`
+    SELECT gps_y AS lat, gps_x AS lon FROM bus_route_stations
+    WHERE route_id = ${routeId} AND seq BETWEEN ${seqA} AND ${seqB} AND gps_y IS NOT NULL
+    ORDER BY seq
   `;
 }
 
