@@ -270,7 +270,7 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
       <p className="text-xs text-gray-400">
         계산 방법: 길과 거리는 카카오맵 도보·자전거 경로, 고도는 Open-Meteo. 평지 속도 걷기 {ASSUME.walkKmh}km/h, 따릉이{' '}
         {ASSUME.bikeKmh}km/h(늦으면 {ASSUME.bikeSlowKmh}km/h)에 기울기만큼 느리거나 빠르게 고쳤어요. 버스는 실시간 도착 예측(없으면{' '}
-        {ASSUME.busKmh}km/h). 속도와 기울기 계수는 수집 데이터 분석 뒤 실제 값으로 바꿀 예정이에요.
+        {ASSUME.busKmh}km/h). 속도와 기울기 계수는 가정값이에요.
       </p>
     </section>
   );
