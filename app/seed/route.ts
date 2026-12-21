@@ -122,6 +122,8 @@ export async function GET() {
     await createBusRouteStations();
     return Response.json({ message: 'Tables created successfully' });
   } catch (error) {
-    return Response.json({ error }, { status: 500 });
+    // 자세한 오류는 서버 기록에만 남긴다. 배포 사이트 화면에 DB 주소 같은 내부 정보가 보이지 않게
+    console.error(error);
+    return Response.json({ error: '테이블을 만들지 못했어요' }, { status: 500 });
   }
 }

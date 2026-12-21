@@ -12,10 +12,13 @@ export const ASSUME = {
   bikeKmh: 13, // 따릉이 평지 속도
   bikeSlowKmh: 10, // 따릉이가 느린 경우 (지각 위험 계산용)
   bikeDockMin: 1, // 대여·반납에 드는 시간
-  lowStock: 5, // 자전거가 이보다 적으면 걸어가는 사이 없어질 수 있다고 본다
+  lowStock: 3, // 자전거가 이보다 적으면 걸어가는 사이 없어질 수 있다고 본다
+  // (주말 수집 171회: 10분 뒤 0대가 된 비율 1대 5.1%, 2대 0.5%, 3대 이상 0.05% 이하. 평일 출퇴근은 월요일에 다시 확인)
   stationRadiusM: 700, // 출발지·도착지에서 따릉이 대여소를 찾는 거리
   stopRadiusM: 500, // 출발지·도착지에서 버스 정류장을 찾는 거리
-  busKmh: 15, // 정차 시간을 포함한 버스 속도 (API 예측을 못 구했을 때만 사용)
+  busKmh: 15, // 정차 시간을 포함한 버스 속도 (노선 고르는 점수, API 예측을 못 구했을 때 타는 시간)
+  busCatchMin: 1, // 버스보다 이만큼 먼저 정류장에 닿아야 탈 수 있다고 본다 (도착 예측 오차가 1분 안팎)
+  closeMin: 2, // 차이가 이 안이면 'N분 빨라요' 대신 '조금 빨라요'라고 한다 (속도·계수가 어림이라 1~2분 차이는 단정하지 않는다)
   hillGrade: 0.03, // 이보다 가파르면 지도에 오르막·내리막으로 칠한다
 };
 
@@ -57,10 +60,10 @@ async function pickStations(from: Spot, to: Spot) {
   const [nearA, nearB] = await Promise.all([stationsNear(from.lat, from.lon, R), stationsNear(to.lat, to.lon, R)]);
   const byDist = (p: LatLon) => (x: BikeStation, y: BikeStation) => distanceKm(p, x) - distanceKm(p, y);
   const nearest = [...nearA].sort(byDist(from))[0] ?? null; // 출발지에서 가장 가까운 대여소 (자전거가 없을 수도 있음)
-  if (!nearB.length) return { start: null, end: null, nearest, altTotal: null, reason: `도착지 ${R}m 안에 따릉이 대여소가 없어요` };
+  if (!nearB.length) return { start: null, end: null, nearest, altExtra: null, reason: `도착지 ${R}m 안에 따릉이 대여소가 없어요` };
 
   // 빌리는 곳과 반납하는 곳을 짝지어 '걷기 + 대여·반납 + 타기 + 걷기' 합이 가장 짧은 짝을 고른다
-  // 빌리는 곳은 자전거가 있는 대여소만 (11번 문서 재고 규칙: 0대인 곳은 뺀다)
+  // 빌리는 곳은 자전거가 있는 대여소만 (0대인 대여소는 빼고, 다른 대여소까지 걷는 시간을 넣는다)
   // shortcut: 반납 자리가 꽉 찼는지는 보지 않는다. 거치대 수 자료가 정확하지 않아서다
   const pairs = nearA
     .filter((s) => s.bikes > 0)
@@ -76,14 +79,15 @@ async function pickStations(from: Spot, to: Spot) {
       : nearA.some((s) => s.bikes > 0)
         ? '빌릴 대여소와 반납할 대여소가 같은 곳뿐이라 따릉이로 갈 수 없어요'
         : `출발지 ${R}m 안 대여소에 자전거가 없어요`;
-    return { start: null, end: null, nearest, altTotal: null, reason };
+    return { start: null, end: null, nearest, altExtra: null, reason };
   }
   const best = pairs[0];
-  // 걸어가 보니 자전거가 없어졌을 때: 빈 대여소에서 다른 대여소까지 더 걸어가서 빌리는 경우 중 가장 빠른 것
+  // 걸어가 보니 자전거가 없어졌을 때: 빈 대여소에서 다른 대여소까지 더 걸어가서 빌리는 경우 중 가장 빠른 것이 몇 분 더 걸리는지
+  // (둘 다 직선거리 어림이라 빼기만 하면 기준이 같다. 그 차이를 카카오 경로로 잰 '늦으면' 시간에 더한다)
   const alts = pairs
     .filter((p) => p.s.station_id !== best.s.station_id)
     .map((p) => walkEst(from, best.s) + walkEst(best.s, p.s) + ASSUME.bikeDockMin + rideEst(p.s, p.e) + walkEst(p.e, to));
-  return { start: best.s, end: best.e, nearest, altTotal: alts.length ? Math.min(...alts) : null, reason: '' };
+  return { start: best.s, end: best.e, nearest, altExtra: alts.length ? Math.min(...alts) - best.total : null, reason: '' };
 }
 
 export type BikeResult =
@@ -98,8 +102,8 @@ export type BikeResult =
       walkFrom: Leg;
       totalMin: number;
       slowTotalMin: number;
-      risky: boolean; // 자전거가 1~4대라 도착 전에 없어질 수 있음
-      altIncluded: boolean; // '늦으면' 시간에 다른 대여소로 가는 경우를 넣었는지
+      risky: boolean; // 자전거가 lowStock보다 적어 도착 전에 없어질 수 있음
+      altIncluded: boolean; // '늦으면' 시간에 다른 대여소까지 더 걷는 시간을 더했는지
     };
 
 export type BusPlan = {
@@ -142,20 +146,27 @@ function bestPerRoute(cands: BusCandidate[], from: LatLon, to: LatLon, straightK
   return [...best.values()].sort((x, y) => x.score - y.score);
 }
 
-// 걸어서 정류장에 닿은 뒤 탈 수 있는 첫 버스 (이미 지나간 버스는 못 탄다)
+// 버스 상태가 이러면 예측 시간이 멈춰 있거나(이미 지나간 차의 값, 새벽에 고정된 값) 쉬는 시간이 빠져 있어 믿을 수 없다
+// 운행종료: 오늘 운행 끝, 회차대기: 종점에서 돌아 나오기 전 쉬는 중, 출발대기: 차고지에서 출발 전
+const unusable = (msg: string | undefined) => /운행종료|회차대기|출발대기/.test(msg ?? '');
+
+// 걸어서 정류장에 닿은 뒤 탈 수 있는 첫 버스 (이미 지나간 버스, 닿기 1분 안에 오는 버스는 못 탄다고 본다)
+// 첫 번째 버스가 위 상태면 뒤따르는 두 번째 버스도 아직 출발 전이거나 쉬는 중이라 이 정류장 정보는 쓰지 않는다
+// shortcut: 회차 지점에서 쉬는 버스도 회차대기 구간을 지난 정류장에서는 '17분후[8번째 전]' 같은 보통 글로 와서 다 거르지 못한다.
+// 회차 지점 순번과 '[N번째 전]'을 비교하면 거를 수 있다(채점 뒤에 검토)
 function catchableBus(item: StationArrival | undefined, walkToMin: number) {
-  if (!item || item.arrmsg1?.includes('운행종료')) return null;
-  const walkSec = walkToMin * 60;
-  const buses = [
-    { veh: item.vehId1, sec: Number(item.traTime1) },
-    { veh: item.vehId2, sec: Number(item.traTime2) },
-  ];
+  if (!item || unusable(item.arrmsg1)) return null;
+  const walkSec = (walkToMin + ASSUME.busCatchMin) * 60;
+  const buses = [{ veh: item.vehId1, sec: Number(item.traTime1) }];
+  if (!unusable(item.arrmsg2)) buses.push({ veh: item.vehId2, sec: Number(item.traTime2) });
   return buses.find((b) => b.veh && b.veh !== '0' && b.sec > 0 && b.sec >= walkSec) ?? null;
 }
 
 // 걷는 시간이 정해지면 탈 수 있는 버스, 기다리는 시간, 타는 시간, 합계를 계산한다
 function evalBus(o: BusOption, walkTo: number, walkFrom: number, walkRouted: boolean): BusPlan {
-  const bus = catchableBus(o.arrA, walkTo);
+  // 회차 지점을 지나는 정류장 쌍은 findBusCandidates에서 뺐지만, 방향이 한 번도 안 바뀌는 노선(앱이 쓰는 노선 중 25개: 순환 23, 한쪽으로만 가는 출퇴근 2)도 있어서
+  // 내릴 정류장이 '회차대기'면(사이에 종점이 있어 쉬었다 옴) 이 노선은 '지금 탈 수 있는 버스 정보 없음'으로 둔다
+  const bus = /회차대기/.test(o.arrB?.arrmsg1 ?? '') ? null : catchableBus(o.arrA, walkTo);
   // 같은 차량이 도착 정류장에 닿는 예측 시각에서 출발 정류장 예측 시각을 빼면 타고 가는 시간이 나온다
   let rideMin = (o.ride_m / 1000 / ASSUME.busKmh) * 60;
   let rideSource: BusPlan['rideSource'] = '거리÷속도';
@@ -197,73 +208,86 @@ function clipPath(path: Path, a: LatLon, b: LatLon): Path | null {
   return best ? [[a.lat, a.lon], ...path.slice(best[0], best[1] + 1), [b.lat, b.lon]] : null;
 }
 
-// 두 곳 근처를 함께 지나는 노선 3개와 실시간 도착 정보
-async function busOptions(from: LatLon, to: LatLon, straightKm: number) {
-  const routes = bestPerRoute(await findBusCandidates(from, to, ASSUME.stopRadiusM), from, to, straightKm).slice(0, 3);
+// 두 곳 근처를 함께 지나는 노선 중 지금 탈 수 있는 노선 3개와 실시간 도착 정보
+async function busOptions(from: LatLon, to: LatLon, straightKm: number, nowMs: number) {
+  const routes = bestPerRoute(await findBusCandidates(from, to, ASSUME.stopRadiusM), from, to, straightKm);
   if (!routes.length) return { options: [] as BusOption[], error: null, allFailed: false };
 
-  // 같은 정류장은 한 번만 조회한다 (정류소 도착 정보는 하루 1,000번 한도)
-  const arsIds = [...new Set(routes.flatMap((r) => [r.ars_a, r.ars_b]))];
+  // 정류소 도착 정보는 하루 1,000번이라 정류장 6곳까지만 조회한다. 한 번 조회하면 그 정류장에 서는 모든 노선의 도착 정보가 오므로
+  // 점수 순서로 노선을 보며 정류장을 모으고, 이미 모은 정류장끼리 다니는 노선은 추가 호출 없이 같이 본다
+  // 새벽(0~3시)엔 심야버스(N…)를 앞에, 낮(6~22시)엔 뒤에 두고 모은다. 안 하면 지금 안 다니는 노선이 정류장 6곳을 먼저 채운다
+  const hour = new Date(nowMs + 9 * 3600_000).getUTCHours(); // 한국 시각
+  const late = (r: { route_nm: string }) => (/^N\d/.test(r.route_nm) ? (hour < 4 ? -1 : hour >= 6 && hour < 23 ? 1 : 0) : 0);
+  const arsIds: string[] = [];
+  for (const r of [...routes].sort((a, b) => late(a) - late(b))) {
+    const add = [...new Set([r.ars_a, r.ars_b])].filter((id) => !arsIds.includes(id));
+    if (arsIds.length + add.length <= 6) arsIds.push(...add);
+  }
   const results = await Promise.allSettled(arsIds.map((id) => getStationArrivals(id)));
   const arrivals = new Map(arsIds.map((id, i) => [id, results[i]]));
   const failed = results.find((r) => r.status === 'rejected');
-  const at = (ars: string, nm: string) => {
+  // 순환·회차 노선은 같은 정류장을 두 번 지나서 같은 노선 항목이 두 개 온다 → 노선 ID와 정류장 순번으로 찾는다
+  const at = (ars: string, routeId: string, seq: number) => {
     const res = arrivals.get(ars);
-    return res?.status === 'fulfilled' ? res.value.find((x) => x.rtNm === nm) : undefined;
+    return res?.status === 'fulfilled' ? res.value.find((x) => x.busRouteId === routeId && Number(x.staOrd) === seq) : undefined;
   };
 
-  const options = routes.map((r) => ({
-    ...r,
-    arrA: at(r.ars_a, r.route_nm),
-    arrB: at(r.ars_b, r.route_nm),
-    arrFailed: arrivals.get(r.ars_a)?.status === 'rejected',
-  }));
-  // 지금 탈 수 있는 버스가 있는 노선부터, 빨리 도착하는 순서로 (이때는 걷는 시간을 직선거리로 어림)
+  const looked: BusOption[] = routes
+    .filter((r) => arsIds.includes(r.ars_a) && arsIds.includes(r.ars_b))
+    .map((r) => ({
+      ...r,
+      arrA: at(r.ars_a, r.route_id, r.seq_a),
+      arrB: at(r.ars_b, r.route_id, r.seq_b),
+      arrFailed: arrivals.get(r.ars_a)?.status === 'rejected',
+    }));
+  // 지금 탈 수 있는 노선을 앞에 두고 3개만 남긴다. 새벽엔 운행이 끝난 낮 노선 대신 심야버스가, 낮엔 N버스 대신 다니는 노선이 남는다
+  // (여기서는 걷는 시간을 직선거리로 어림하고, 남긴 3개는 뒤에서 카카오 경로로 다시 잰다)
   const est = (o: BusOption) => evalBus(o, o.walkTo, o.walkFrom, false).totalMin ?? Infinity;
-  options.sort((x, y) => est(x) - est(y));
+  const options = looked.sort((x, y) => est(x) - est(y) || x.score - y.score).slice(0, 3);
   const error = failed ? String((failed as PromiseRejectedResult).reason?.message ?? failed) : null;
   return { options, error, allFailed: results.every((r) => r.status === 'rejected') };
 }
 
 // 출발지 → 도착지: '걷기-따릉이-걷기'와 '걷기-버스-걷기' 두 경로를 계산한다
-export async function compareSpots(from: Spot, to: Spot) {
+export async function compareSpots(from: Spot, to: Spot, nowMs: number) {
   const straightKm = distanceKm(from, to);
-  const [pick, bus] = await Promise.all([pickStations(from, to), busOptions(from, to, straightKm)]);
-  const best = bus.options[0];
+  const [pick, bus] = await Promise.all([pickStations(from, to), busOptions(from, to, straightKm, nowMs)]);
   const d = ASSUME.detour;
+  const opts = bus.options;
+  // 버스 노선 3개 모두 정류장까지 걷는 길을 카카오로 잰다 (노선끼리 같은 기준으로 비교). 같은 정류장은 한 번만
+  const toStops = [...new Map(opts.map((o) => [o.ars_a, { lat: o.lat_a, lon: o.lon_a }])).entries()];
+  const fromStops = [...new Map(opts.map((o) => [o.ars_b, { lat: o.lat_b, lon: o.lon_b }])).entries()];
 
-  // 카카오 경로 5개(걷기 4 + 자전거 1)를 한꺼번에 요청한다. 하루 무료 한도는 도보·자전거 각 1,000번
-  // shortcut: 버스는 첫 번째 노선만 카카오 경로로 다시 재고, 나머지 노선은 직선거리 어림으로 둔다 (호출 수 절약)
-  const [bWalkTo, bRide, bWalkFrom, uWalkTo, uWalkFrom, stops, shape] = await Promise.all([
+  // 카카오 경로를 한꺼번에 요청한다 (따릉이 걷기 2 + 자전거 1, 버스 걷기 2~6). 하루 무료 한도는 도보·자전거 각 1,000번
+  // 노선 모양은 1등이 정해지기 전에 세 노선 모두 받아 둔다 (노선마다 하루 캐시)
+  const [bWalkTo, bRide, bWalkFrom, uTo, uFrom, shapes] = await Promise.all([
     pick.start ? getRoute('walk', from, pick.start, d) : null,
     pick.start && pick.end ? getRoute('bicycle', pick.start, pick.end, d) : null,
     pick.start && pick.end ? getRoute('walk', pick.end, to, d) : null,
-    best ? getRoute('walk', from, { lat: best.lat_a, lon: best.lon_a }, d) : null,
-    best ? getRoute('walk', { lat: best.lat_b, lon: best.lon_b }, to, d) : null,
-    best ? busStopsBetween(best.route_id, best.seq_a, best.seq_b).catch(() => []) : [],
-    best ? getRoutePath(best.route_id).catch(() => null) : null,
+    Promise.all(toStops.map(([, p]) => getRoute('walk', from, p, d))),
+    Promise.all(fromStops.map(([, p]) => getRoute('walk', p, to, d))),
+    Promise.all(opts.map((o) => getRoutePath(o.route_id).catch(() => null))),
   ]);
 
-  // 고도는 다섯 경로를 한 번에 받는다
-  const present = [bWalkTo, bRide, bWalkFrom, uWalkTo, uWalkFrom].filter((r): r is Route => r !== null);
+  // 고도는 모든 경로를 한 번에 받는다
+  const present = [bWalkTo, bRide, bWalkFrom, ...uTo, ...uFrom].filter((r): r is Route => r !== null);
   const profs = await getProfiles(present.map((r) => r.path));
-  const leg = (r: Route | null, kmh: number, factor: (g: number) => number): Leg | null => {
-    if (!r) return null;
+  const leg = (r: Route, kmh: number, factor: (g: number) => number): Leg => {
     const prof = profs[present.indexOf(r)];
     return { route: r, prof, min: minutes(r, prof, kmh, factor) };
   };
 
   let bike: BikeResult = { ok: false, reason: pick.reason, nearest: pick.nearest };
-  const walkTo = leg(bWalkTo, ASSUME.walkKmh, walkFactor);
-  const ride = leg(bRide, ASSUME.bikeKmh, bikeFactor);
-  const walkFrom = leg(bWalkFrom, ASSUME.walkKmh, walkFactor);
-  if (pick.start && pick.end && walkTo && ride && walkFrom) {
+  if (pick.start && pick.end && bWalkTo && bRide && bWalkFrom) {
+    const walkTo = leg(bWalkTo, ASSUME.walkKmh, walkFactor);
+    const ride = leg(bRide, ASSUME.bikeKmh, bikeFactor);
+    const walkFrom = leg(bWalkFrom, ASSUME.walkKmh, walkFactor);
     const fixed = walkTo.min + ASSUME.bikeDockMin + walkFrom.min;
     const slow = fixed + minutes(ride.route, ride.prof, ASSUME.bikeSlowKmh, bikeFactor);
     const risky = pick.start.bikes < ASSUME.lowStock;
-    const altIncluded = risky && pick.altTotal !== null;
-    // 자전거가 1~4대면 걸어가는 사이 없어질 수 있다 → '늦으면'에 빈 대여소에서 다른 대여소까지 더 걷는 경우를 넣는다
-    // shortcut: 두 번째 대여소 경로는 카카오 경로 대신 직선거리로 어림한다. '3분 안에 없어질 확률' 판단도 아직 없다
+    const altIncluded = risky && pick.altExtra !== null;
+    // 자전거가 1~2대면 걸어가는 사이 없어질 수 있다 → '늦으면'(천천히 탈 때)에 빈 대여소에서 다른 대여소까지 더 걷는 시간을 더한다
+    // shortcut: 더 걷는 시간은 카카오 경로 대신 직선거리로 어림한다. '3분 안에 없어질 확률' 판단도 아직 없다
     bike = {
       ok: true,
       start: pick.start,
@@ -273,51 +297,54 @@ export async function compareSpots(from: Spot, to: Spot) {
       ride,
       walkFrom,
       totalMin: fixed + ride.min,
-      slowTotalMin: altIncluded ? Math.max(slow, pick.altTotal!) : slow,
+      slowTotalMin: slow + (altIncluded ? pick.altExtra! : 0),
       risky,
       altIncluded,
     };
   }
 
-  const busWalkTo = leg(uWalkTo, ASSUME.walkKmh, walkFactor);
-  const busWalkFrom = leg(uWalkFrom, ASSUME.walkKmh, walkFactor);
-  // 첫 노선과 같은 정류장을 쓰는 노선은 카카오로 잰 걷는 시간을 같이 쓴다 (같은 길을 걷기 때문)
-  const plans = bus.options.map((o) => {
-    const to = busWalkTo && o.ars_a === best.ars_a ? busWalkTo.min : null;
-    const fromMin = busWalkFrom && o.ars_b === best.ars_b ? busWalkFrom.min : null;
-    return evalBus(o, to ?? o.walkTo, fromMin ?? o.walkFrom, to !== null && fromMin !== null);
-  });
-  // 카카오 경로로 다시 재서 첫 노선을 못 타게 될 수도 있으니, 탈 수 있는 노선이 앞에 오게 다시 정렬한다
-  plans.sort((x, y) => (x.totalMin ?? Infinity) - (y.totalMin ?? Infinity));
-  // 버스 길은 노선 좌표를 잘라 도로를 따라 그리고, 못 받으면 정류장끼리 직선으로 잇는다
-  const stopPath: Path = stops.map((s) => [s.lat, s.lon]);
-  const busPath = (best && shape && clipPath(shape, { lat: best.lat_a, lon: best.lon_a }, { lat: best.lat_b, lon: best.lon_b })) || stopPath;
+  // 버스: 노선마다 카카오로 잰 걷는 시간으로 계산해서, 지금 탈 수 있고 빨리 도착하는 노선이 앞에 오게 정렬한다
+  const walkToLeg = new Map(toStops.map(([id], i) => [id, leg(uTo[i], ASSUME.walkKmh, walkFactor)]));
+  const walkFromLeg = new Map(fromStops.map(([id], i) => [id, leg(uFrom[i], ASSUME.walkKmh, walkFactor)]));
+  const ranked = opts
+    .map((o, i) => {
+      const [wTo, wFrom] = [walkToLeg.get(o.ars_a)!, walkFromLeg.get(o.ars_b)!];
+      return { o, shape: shapes[i], wTo, wFrom, plan: evalBus(o, wTo.min, wFrom.min, !wTo.route.estimated && !wFrom.route.estimated) };
+    })
+    .sort((x, y) => (x.plan.totalMin ?? Infinity) - (y.plan.totalMin ?? Infinity));
+  const top = ranked[0];
 
-  // 지도에 그린 길·걷는 길·고도는 best 노선 것이다 (pathRoute로 화면에서 추천 노선과 같은지 확인)
+  // 지도에는 맨 위 노선을 그린다. 버스 길은 노선 좌표를 잘라 도로를 따라 그리고, 못 받으면 정류장끼리 직선으로 잇는다
+  let busPath: Path = [];
+  if (top) {
+    const { o } = top;
+    busPath =
+      (top.shape && clipPath(top.shape, { lat: o.lat_a, lon: o.lon_a }, { lat: o.lat_b, lon: o.lon_b })) ||
+      (await busStopsBetween(o.route_id, o.seq_a, o.seq_b).catch(() => [])).map((p): [number, number] => [p.lat, p.lon]);
+  }
+
   return {
     straightKm,
     bike,
     bus: {
-      plans,
+      plans: ranked.map((r) => r.plan),
       error: bus.error,
       allFailed: bus.allFailed,
-      walkTo: busWalkTo,
-      walkFrom: busWalkFrom,
+      walkTo: top?.wTo ?? null,
+      walkFrom: top?.wFrom ?? null,
       path: busPath,
-      pathRoute: best?.route_nm ?? null,
     },
   };
 }
 
 // 같은 출발·도착은 같은 30초 구간(slot) 안에서 계산 결과를 다시 쓴다. 검색창에 글자를 칠 때마다 페이지가 다시 그려져도
 // 카카오(도보·자전거 하루 각 1,000번)와 버스 도착 정보(하루 1,000번) 한도를 쓰지 않게 하려는 것
-// slot을 캐시 키에 넣어 버스 도착 시간이 30초보다 오래 묵지 않게 한다
+// slot을 캐시 키에 넣어 버스 도착 시간이 30초보다 오래 묵지 않게 한다. 시각(새벽·낮 구분)도 slot에서 얻는다
 // shortcut: 서버 메모리 캐시라 인스턴스가 바뀌면 다시 계산한다. 사용자가 많아지면 'use cache: remote'로 바꾼다
 async function compareSpotsCached(from: Spot, to: Spot, slot: number) {
   'use cache';
-  void slot; // 계산에는 안 쓰고 캐시 키로만 쓴다
   cacheLife({ stale: 30, revalidate: 30, expire: 60 });
-  return compareSpots(from, to);
+  return compareSpots(from, to, slot * 30_000);
 }
 
 // 화면에서 부르는 함수: 지금 시각으로 30초 구간 번호를 만들어 캐시된 계산을 부른다

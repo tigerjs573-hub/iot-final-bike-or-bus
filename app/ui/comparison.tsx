@@ -1,11 +1,24 @@
 import { ASSUME, compareNow, type BusPlan, type Leg, type Spot } from '@/app/lib/compare';
+import type { Piece } from '@/app/lib/elevation';
 import RouteMap, { type MapLine, type MapPin } from '@/app/ui/route-map';
 
 const m = (min: number) => `${Math.max(0, Math.round(min))}분`;
 
-// 지도 색: 따릉이 길은 기울기에 따라 오르막 빨강, 평지 초록, 내리막 파랑. 걷는 길은 회색 점선, 버스는 하늘색
-const COLOR = { up: '#dc2626', flat: '#059669', down: '#2563eb', walk: '#6b7280', bus: '#0ea5e9', pin: '#111827' };
+// 지도 색: 따릉이 길은 기울기에 따라 오르막 빨강, 평지 초록, 내리막 파랑. 버스는 자주색(하늘색은 지도의 철길·강과 섞여 바꿈)
+// 걷는 길은 그 탈것의 색으로 된 점선. 네 색은 색약 구분과 밝은 지도 위 대비(3:1 이상)를 검사 도구로 확인했다
+const COLOR = { up: '#dc2626', flat: '#059669', down: '#2563eb', bus: '#a21caf', pin: '#111827' };
 const hillColor = (g: number) => (g >= ASSUME.hillGrade ? COLOR.up : g <= -ASSUME.hillGrade ? COLOR.down : COLOR.flat);
+
+// 따릉이 길 조각의 지도 색. 앞뒤 조각과 거리로 가중 평균한 기울기로 정하고, 앞뒤 색이 같은데 혼자 다른 조각은 앞뒤 색을 따른다
+// 90m 격자 고도 자료의 잡음으로 100m마다 색이 번갈아 바뀌어 보이는 것을 막는다 (시간 계산은 조각별 기울기를 그대로 쓴다)
+function rideColors(pieces: Piece[]) {
+  const colors = pieces.map((_, i) => {
+    const near = pieces.slice(Math.max(0, i - 1), i + 2);
+    const km = near.reduce((s, q) => s + q.km, 0);
+    return hillColor(km > 0 ? near.reduce((s, q) => s + q.grade * q.km, 0) / km : 0);
+  });
+  return colors.map((c, i) => (i > 0 && colors[i - 1] === colors[i + 1] ? colors[i - 1] : c));
+}
 const hillText = (leg: Leg) =>
   leg.prof.ok ? `오르막 +${Math.round(leg.prof.ascentM)}m · 내리막 −${Math.round(leg.prof.descentM)}m` : '고도 정보를 못 받았어요';
 
@@ -39,10 +52,10 @@ function Bar({ segments, scale }: { segments: Segment[]; scale: number }) {
 
 function busSegments(p: BusPlan): Segment[] {
   return [
-    { label: '정류장까지 걷기', min: p.walkToMin, color: 'bg-sky-200' },
-    { label: '기다리기', min: p.waitMin ?? 0, color: 'bg-amber-300' },
-    { label: '타고 가기', min: p.rideMin, color: 'bg-sky-600' },
-    { label: '내려서 걷기', min: p.walkFromMin, color: 'bg-sky-200' },
+    { label: '정류장까지 걷기', min: p.walkToMin, color: 'bg-fuchsia-200' },
+    ...(p.waitMin === null ? [] : [{ label: '기다리기', min: p.waitMin, color: 'bg-amber-300' }]), // 탈 버스를 모르면 기다리는 칸을 뺀다
+    { label: '타고 가기', min: p.rideMin, color: 'bg-fuchsia-600' },
+    { label: '내려서 걷기', min: p.walkFromMin, color: 'bg-fuchsia-200' },
   ];
 }
 
@@ -72,50 +85,65 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
   else if (busTotal === null)
     verdict = busUnknown
       ? `실시간 버스 정보를 못 받아 버스와 비교하지 못했어요. 따릉이는 ${m(bikeTotal)} 걸려요`
-      : '지금 탈 수 있는 버스를 찾지 못했어요. 따릉이를 추천해요';
-  else if (Math.abs(bikeTotal - busTotal) < 1) verdict = '따릉이와 버스가 거의 같아요';
-  else verdict = bikeTotal < busTotal
-    ? `지금은 따릉이가 ${m(busTotal - bikeTotal)} 빨라요`
-    : `지금은 버스(${best!.route})가 ${m(bikeTotal - busTotal)} 빨라요`;
-  const bikeWins = bikeTotal !== null && (busTotal === null || bikeTotal <= busTotal);
-  // 버스 정보를 몰라 비교를 못 했으면 지도에서 어느 쪽도 흐리게 그리지 않는다
-  const bikeBold = bikeWins || busUnknown;
-  const busBold = !bikeWins || busUnknown;
+      : `지금 탈 수 있는 버스를 찾지 못했어요. 따릉이는 ${m(bikeTotal)} 걸려요`; // 버스가 쉬는 중이라 시간을 모를 때도 있어 비교 없이 추천하지 않는다
+  else {
+    // 카드에 보이는 반올림한 분끼리 빼야 '32분 vs 30분인데 1분 빨라요' 같은 어긋남이 없다
+    const gap = Math.round(bikeTotal) - Math.round(busTotal);
+    const winner = gap < 0 ? '따릉이가' : `버스(${best!.route})가`;
+    if (gap === 0) verdict = '따릉이와 버스가 거의 같아요';
+    else if (Math.abs(gap) <= ASSUME.closeMin) verdict = `지금은 ${winner} 조금 빨라요 (${m(Math.abs(gap))} 차이)`;
+    else verdict = `지금은 ${winner} ${m(Math.abs(gap))} 빨라요`;
+  }
+  // 결론 문장과 같은 기준(반올림한 분)으로 이기는 쪽을 정한다
+  const bikeWins = bikeTotal !== null && (busTotal === null || Math.round(bikeTotal) <= Math.round(busTotal));
+  // 지도에서는 이기는 쪽만 굵게 그린다. '거의 같아요'나 버스 정보를 모를 때 둘 다 굵게 하면
+  // 나중에 그린 버스 선이 같은 도로의 따릉이 선을 덮어 버린다 (거의 같으면 따릉이 쪽을 굵게)
+  const bikeBold = bikeWins;
+  const busBold = !bikeWins;
+  // 탈 수 있는 버스가 없으면 지도에 버스 길을 그리지 않는다 (정보를 못 받았을 때는 노선 위치라도 보여 준다)
+  const showBus = busTotal !== null || busUnknown;
 
-  // 지도: 이기는 쪽은 굵고 진하게 맨 위에, 지는 쪽은 얇고 흐리게 아래에 그린다
+  // 지도: 이기는 쪽은 굵게 먼저 깔고, 지는 쪽은 가늘게 그 위에 그린다. 두 길이 같은 도로를 지나도 굵은 선 가운데로 가는 선이 보여 둘 다 보인다
   const bikeLines: MapLine[] = [];
   const busLines: MapLine[] = [];
   const pins: MapPin[] = [
     { lat: from.lat, lon: from.lon, label: '출발', color: COLOR.pin },
     { lat: to.lat, lon: to.lon, label: '도착', color: COLOR.pin },
   ];
-  const look = (win: boolean) => ({ weight: win ? 7 : 4, opacity: win ? 0.95 : 0.55 });
-  const walkLine = (list: MapLine[], leg: Leg | null, win: boolean) =>
-    leg && list.push({ path: leg.route.path, color: COLOR.walk, dashed: true, ...look(win), weight: 3 });
+  const look = (win: boolean) => ({ weight: win ? 8 : 4 });
+  const walkLine = (list: MapLine[], leg: Leg | null, color: string, win: boolean) =>
+    leg && list.push({ path: leg.route.path, color, dashed: true, weight: win ? 5 : 4 });
   if (bike.ok) {
-    walkLine(bikeLines, bike.walkTo, bikeBold);
-    walkLine(bikeLines, bike.walkFrom, bikeBold);
-    for (const piece of bike.ride.prof.pieces) bikeLines.push({ path: piece.path, color: hillColor(piece.grade), ...look(bikeBold) });
+    walkLine(bikeLines, bike.walkTo, COLOR.flat, bikeBold);
+    walkLine(bikeLines, bike.walkFrom, COLOR.flat, bikeBold);
+    // 색이 같은 조각이 이어지면 선 하나로 합친다 (조각끼리는 끝점을 같이 쓰므로 앞 점 하나는 뺀다)
+    const pieces = bike.ride.prof.pieces;
+    const colors = rideColors(pieces);
+    pieces.forEach((piece, i) => {
+      const last = bikeLines[bikeLines.length - 1];
+      if (i > 0 && last.color === colors[i]) last.path = [...last.path, ...piece.path.slice(1)];
+      else bikeLines.push({ path: piece.path, color: colors[i], ...look(bikeBold) });
+    });
+    // 핀 글자가 겹치지 않게 출발·도착은 점 위, 따릉이는 점 오른쪽, 버스는 점 아래에 단다
     pins.push(
-      { lat: bike.start.lat, lon: bike.start.lon, label: '대여', color: COLOR.flat },
-      { lat: bike.end.lat, lon: bike.end.lon, label: '반납', color: COLOR.flat },
+      { lat: bike.start.lat, lon: bike.start.lon, label: '대여', color: COLOR.flat, anchor: [-0.1, 0.5] },
+      { lat: bike.end.lat, lon: bike.end.lon, label: '반납', color: COLOR.flat, anchor: [-0.1, 0.5] },
     );
   }
-  // 지도의 버스 길·걷는 길은 카드 맨 위 노선 것일 때만 그린다
-  const busDrawn = bus.pathRoute !== null && bus.pathRoute === bus.plans[0]?.route;
-  if (busDrawn) {
-    walkLine(busLines, bus.walkTo, busBold);
-    walkLine(busLines, bus.walkFrom, busBold);
+  // 지도의 버스 길·걷는 길은 카드 맨 위 노선 것이다
+  if (showBus) {
+    walkLine(busLines, bus.walkTo, COLOR.bus, busBold);
+    walkLine(busLines, bus.walkFrom, COLOR.bus, busBold);
   }
-  if (busDrawn && bus.path.length) {
+  if (showBus && bus.path.length) {
     busLines.push({ path: bus.path, color: COLOR.bus, ...look(busBold) });
     const [first, last] = [bus.path[0], bus.path[bus.path.length - 1]];
     pins.push(
-      { lat: first[0], lon: first[1], label: '승차', color: COLOR.bus },
-      { lat: last[0], lon: last[1], label: '하차', color: COLOR.bus },
+      { lat: first[0], lon: first[1], label: '승차', color: COLOR.bus, anchor: [0.5, -0.4] },
+      { lat: last[0], lon: last[1], label: '하차', color: COLOR.bus, anchor: [0.5, -0.4] },
     );
   }
-  const lines = bikeWins ? [...busLines, ...bikeLines] : [...bikeLines, ...busLines];
+  const lines = bikeWins ? [...bikeLines, ...busLines] : [...busLines, ...bikeLines];
   const estimated = [bike.ok && bike.walkTo, bike.ok && bike.ride, bike.ok && bike.walkFrom, bus.walkTo, bus.walkFrom].some(
     (l) => l && l.route.estimated,
   );
@@ -127,17 +155,31 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
           {from.name} → {to.name} · 직선 {straightKm.toFixed(1)}km
         </p>
         <h2 className="mt-1 text-2xl font-bold">{verdict}</h2>
+        {bike.ok && bike.start.age_min > 20 && (
+          <p className="mt-1 text-xs text-amber-700">
+            따릉이 자전거 수가 {Math.round(bike.start.age_min)}분 전 값이라 지금과 다를 수 있어요.
+          </p>
+        )}
         {straightKm > 5 && <p className="mt-1 text-xs text-amber-700">이 서비스는 1~4km 정도의 가까운 거리를 위해 만들었어요.</p>}
       </div>
 
       <div>
         <RouteMap lines={lines} pins={pins} />
         <div className="mt-1 flex flex-wrap gap-x-3 text-xs text-gray-600">
-          <span style={{ color: COLOR.flat }}>━ 따릉이 평지</span>
-          <span style={{ color: COLOR.up }}>━ 오르막</span>
-          <span style={{ color: COLOR.down }}>━ 내리막</span>
-          <span style={{ color: COLOR.walk }}>┅ 걷기</span>
-          <span style={{ color: COLOR.bus }}>━ 버스</span>
+          {/* 글자는 읽기 쉽게 회색으로 두고, 앞의 선 모양에만 색을 입힌다 */}
+          {(
+            [
+              [COLOR.flat, '━', '따릉이 평지'],
+              [COLOR.up, '━', '오르막'],
+              [COLOR.down, '━', '내리막'],
+              [COLOR.bus, '━', '버스'],
+              ['#4b5563', '┅', '점선은 걷는 길'],
+            ] as const
+          ).map(([color, mark, text]) => (
+            <span key={text}>
+              <span style={{ color }}>{mark}</span> {text}
+            </span>
+          ))}
         </div>
         {estimated && <p className="mt-1 text-xs text-amber-700">카카오 경로를 못 받은 구간은 직선거리 × {ASSUME.detour}로 어림했어요.</p>}
       </div>
@@ -181,7 +223,7 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
             {bike.risky && (
               <p className="mt-1 text-sm text-amber-700">
                 자전거가 {bike.start.bikes}대뿐이라 걸어가는 사이 없어질 수 있어요.
-                {bike.altIncluded ? ' \'늦으면\' 시간에 다른 대여소까지 더 걷는 경우를 넣었어요.' : ' 근처에 자전거가 있는 다른 대여소가 없어요.'}
+                {bike.altIncluded ? ' \'늦으면\' 시간에 다른 대여소까지 더 걷는 시간을 더했어요.' : ' 근처에 자전거가 있는 다른 대여소가 없어요.'}
               </p>
             )}
           </>
@@ -192,11 +234,11 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
 
       <div className="rounded-lg border border-gray-200 p-4">
         <div className="flex items-baseline justify-between">
-          <h3 className="font-semibold text-sky-700">버스{bus.plans[0] ? ` ${bus.plans[0].route}` : ''}</h3>
+          <h3 className="font-semibold text-fuchsia-700">버스{bus.plans[0] ? ` ${bus.plans[0].route}` : ''}</h3>
           <p className="text-xl font-bold">{busTotal === null ? '–' : m(busTotal)}</p>
         </div>
         {bus.plans.length === 0 && (
-          <p className="mt-2 text-sm text-gray-600">두 곳 근처({ASSUME.stopRadiusM}m)를 함께 지나는 서울 버스가 없어요.</p>
+          <p className="mt-2 text-sm text-gray-600">두 곳 근처({ASSUME.stopRadiusM}m)를 회차 없이 함께 지나는 서울 버스가 없어요.</p>
         )}
         {bus.plans.map((p, i) => (
           <div key={p.route} className={i === 0 ? 'mt-3' : 'mt-4 border-t border-gray-100 pt-3'}>
@@ -213,12 +255,16 @@ export default async function Comparison({ from, to }: { from: Spot; to: Spot })
             </p>
           </div>
         ))}
-        {busDrawn && bus.walkTo && bus.walkFrom && (
+        {bus.walkTo && bus.walkFrom && (
           <p className="mt-2 text-xs text-gray-500">
             걷는 길 {hillText(bus.walkTo)} (정류장까지) / {hillText(bus.walkFrom)} (내려서)
           </p>
         )}
-        {bus.error && <p className="mt-2 text-xs text-red-600">실시간 버스 정보를 {bus.allFailed ? '' : '일부 '}못 불러왔어요: {bus.error}</p>}
+        {bus.error && (
+          <p className="mt-2 text-xs text-red-600">
+            실시간 버스 정보를 {bus.allFailed ? '' : '일부 '}못 불러왔어요. 버스 정보 서버가 잠시 응답하지 않아요.
+          </p>
+        )}
       </div>
 
       <p className="text-xs text-gray-400">

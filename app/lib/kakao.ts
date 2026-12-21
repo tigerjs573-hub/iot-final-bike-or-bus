@@ -22,15 +22,17 @@ async function kakaoGet(path: string, params: Record<string, string>) {
 type KeywordDoc = { place_name: string; road_address_name: string; address_name: string; x: string; y: string };
 type AddressDoc = { address_name: string; road_address: { address_name: string; building_name: string } | null; x: string; y: string };
 
-// 장소 이름(키워드)으로 먼저 찾고, 없으면 주소로 찾는다. 따릉이가 서울에만 있어서 서울만 남긴다
+// 장소 이름(키워드)으로 먼저 찾고, 서울 안 결과가 없으면 주소로 찾는다. 따릉이가 서울에만 있어서 서울만 남긴다
+// (검색 사각형이 경기도 일부도 덮어서, 서울을 먼저 걸러야 키워드 결과가 모두 경기도일 때 주소 검색으로 넘어간다)
 export async function searchPlaces(query: string): Promise<Place[]> {
+  const inSeoul = (p: Place) => p.address.startsWith('서울');
   const kw = await kakaoGet('/v2/local/search/keyword.json', { query, size: '8', rect: SEOUL_RECT });
   let places: Place[] = (kw.documents as KeywordDoc[]).map((d) => ({
     name: d.place_name,
     address: d.road_address_name || d.address_name,
     lat: Number(d.y),
     lon: Number(d.x),
-  }));
+  })).filter(inSeoul);
   if (!places.length) {
     const ad = await kakaoGet('/v2/local/search/address.json', { query, size: '8' });
     places = (ad.documents as AddressDoc[]).map((d) => ({
@@ -38,9 +40,9 @@ export async function searchPlaces(query: string): Promise<Place[]> {
       address: d.road_address?.address_name || d.address_name,
       lat: Number(d.y),
       lon: Number(d.x),
-    }));
+    })).filter(inSeoul);
   }
-  return places.filter((p) => p.address.startsWith('서울'));
+  return places;
 }
 
 // 두 지점 사이 직선거리 (km, 하버사인 공식)

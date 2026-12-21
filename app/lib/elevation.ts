@@ -39,9 +39,10 @@ const flat = (path: Path): Profile => ({ pieces: [{ path, km: 0, grade: 0 }], as
 
 // 여러 경로의 고도를 한 번의 요청으로 받는다 (Open-Meteo는 한 번에 100곳까지)
 // 경로마다 '길이÷간격' 조각에 시작점과 남은 꼬리 조각이 하나씩 더 생기므로 경로당 2곳씩 빼고 간격을 정한다
+// 간격은 100m 이상: 고도 자료 격자(약 90m)보다 촘촘하게 재면 격자 경계의 계단을 오르막·내리막으로 착각한다
 export async function getProfiles(paths: Path[]): Promise<Profile[]> {
   const lengths = paths.map((p) => p.slice(1).reduce((s, q, i) => s + distM(p[i], q), 0));
-  const stepM = Math.max(50, lengths.reduce((s, x) => s + x, 0) / (100 - 2 * paths.length));
+  const stepM = Math.max(100, lengths.reduce((s, x) => s + x, 0) / (100 - 2 * paths.length));
   const cuts = paths.map((p) => cut(p, stepM));
   const samples = cuts.flatMap((cs) => [cs[0][0], ...cs.map((c) => c[c.length - 1])]);
 
@@ -61,14 +62,17 @@ export async function getProfiles(paths: Path[]): Promise<Profile[]> {
 
   let k = 0;
   return cuts.map((cs) => {
-    let z0 = elev[k++];
+    const raw = elev.slice(k, k + cs.length + 1);
+    k += cs.length + 1;
+    // 앞뒤 점과 평균을 내서 고도 자료의 잔물결을 줄인다. 안 하면 평지·내리막도 오르락내리락으로 계산돼
+    // 자전거가 손해를 본다 (오르막 손해가 내리막 이득보다 커서 잡음이 쌓임)
+    // 양 끝 점은 평균하지 않는다. 끝까지 평균하면 조각이 1~2개인 짧은 길의 오르막이 절반 이하로 줄어든다
+    const z = raw.map((x, i) => (i === 0 || i === raw.length - 1 ? x : (raw[i - 1] + x + raw[i + 1]) / 3));
     let ascentM = 0;
     let descentM = 0;
-    const pieces = cs.map((path) => {
-      const z1 = elev[k++];
-      const km = path.slice(1).reduce((s, q, i) => s + distM(path[i], q), 0) / 1000;
-      const dz = z1 - z0;
-      z0 = z1;
+    const pieces = cs.map((path, i) => {
+      const km = path.slice(1).reduce((s, q, j) => s + distM(path[j], q), 0) / 1000;
+      const dz = z[i + 1] - z[i];
       if (dz > 0) ascentM += dz;
       else descentM -= dz;
       // 짧은 조각은 고도 오차가 기울기를 부풀리므로 0으로 보고, 나머지도 ±15%에서 자른다

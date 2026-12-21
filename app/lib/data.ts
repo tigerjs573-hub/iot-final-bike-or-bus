@@ -1,6 +1,7 @@
 import postgres from 'postgres';
 
-export const sql = postgres(process.env.POSTGRES_URL!, { ssl: 'require' });
+// connect_timeout: DB가 응답하지 않을 때 기본 30초 대신 10초만 기다리고 오류로 넘긴다 (화면이 오래 멈추지 않게)
+export const sql = postgres(process.env.POSTGRES_URL!, { ssl: 'require', connect_timeout: 10 });
 
 export type BikeStation = {
   station_id: string;
@@ -74,27 +75,32 @@ export async function findBusCandidates(
 ) {
   const a = box(from.lat, from.lon, m);
   const b = box(to.lat, to.lon, m);
+  // 노선 유형 10(시티투어버스)·14(한강버스, 배)는 시내버스가 아니라 뺀다
+  // 탈 곳과 내릴 곳의 방향(direction)이 다르면 사이에 회차 지점이 있다. 버스가 그곳에서 얼마나 쉴지 몰라 그런 쌍은 뺀다
+  // (수집한 7016·N26 자료로 재 보면 이런 구간은 도착을 중앙값 9~12분 일찍 계산했다)
   return sql<BusCandidate[]>`
     WITH a AS (
-      SELECT route_id, route_nm, seq, ars_id, station_nm, gps_x, gps_y FROM bus_route_stations
-      WHERE gps_y BETWEEN ${a.lat1} AND ${a.lat2} AND gps_x BETWEEN ${a.lon1} AND ${a.lon2} AND ars_id IS NOT NULL
+      SELECT route_id, route_nm, seq, ars_id, station_nm, gps_x, gps_y, direction FROM bus_route_stations
+      WHERE gps_y BETWEEN ${a.lat1} AND ${a.lat2} AND gps_x BETWEEN ${a.lon1} AND ${a.lon2} AND ars_id ~ '^[0-9]{5}$'
+        AND route_type NOT IN ('10', '14')
     ), b AS (
-      SELECT route_id, seq, ars_id, station_nm, gps_x, gps_y FROM bus_route_stations
-      WHERE gps_y BETWEEN ${b.lat1} AND ${b.lat2} AND gps_x BETWEEN ${b.lon1} AND ${b.lon2} AND ars_id IS NOT NULL
+      SELECT route_id, seq, ars_id, station_nm, gps_x, gps_y, direction FROM bus_route_stations
+      WHERE gps_y BETWEEN ${b.lat1} AND ${b.lat2} AND gps_x BETWEEN ${b.lon1} AND ${b.lon2} AND ars_id ~ '^[0-9]{5}$'
+        AND route_type NOT IN ('10', '14')
     )
     SELECT a.route_id, a.route_nm,
       a.seq AS seq_a, a.ars_id AS ars_a, a.station_nm AS nm_a, a.gps_y AS lat_a, a.gps_x AS lon_a,
       b.seq AS seq_b, b.ars_id AS ars_b, b.station_nm AS nm_b, b.gps_y AS lat_b, b.gps_x AS lon_b,
       (SELECT sum(s.full_sect_dist) FROM bus_route_stations s
         WHERE s.route_id = a.route_id AND s.seq > a.seq AND s.seq <= b.seq)::float AS ride_m
-    FROM a JOIN b ON a.route_id = b.route_id AND b.seq > a.seq
+    FROM a JOIN b ON a.route_id = b.route_id AND b.seq > a.seq AND a.direction = b.direction
   `;
 }
 
-// 종류별 마지막 수집 시각 (화면의 "마지막 수집 N분 전")
+// 종류별 마지막 수집 시각 (화면의 "마지막 수집 N분 전"). 전부 실패한 수집(ok_routes 0)은 빼야 '방금 수집'으로 속지 않는다
 export async function getLastCollected() {
   return sql<{ kind: string; age_min: number }[]>`
     SELECT kind, extract(epoch FROM now() - max(collected_at))::float / 60 AS age_min
-    FROM collect_runs GROUP BY kind
+    FROM collect_runs WHERE ok_routes > 0 GROUP BY kind
   `;
 }
